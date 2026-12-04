@@ -2,15 +2,30 @@
 import os, sys, json, zipfile, plistlib, tempfile, shutil, subprocess, re, stat, hashlib, signal, errno
 import urllib.request, urllib.parse
 from pathlib import Path, PurePosixPath
+from xml.parsers.expat import ExpatError
 
 COMMON = {'cmcc_cn','unicom_cn','chinatelecom_usim_cn','cbn_cn'}
 TARGETS = {'cmcc_cn':'中国移动','unicom_cn':'中国联通','chinatelecom_usim_cn':'中国电信','cbn_cn':'中国广电','hutchison_hk':'Hutchison HK','webbing':'Webbing'}
+ENGLISH_CARRIER_NAMES = {
+    'cmcc_cn': 'China Mobile',
+    'unicom_cn': 'China Unicom',
+    'chinatelecom_usim_cn': 'China Telecom',
+    'cbn_cn': 'China Broadnet',
+}
 work = None
 mounts = []
 items = []
 warnings = []
 firmware_family = None
 firmware_meta = None
+
+def model_catalog():
+    try:
+        return json.loads(Path(__file__).with_name('devices.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+MODEL_NAMES = model_catalog()
 
 def event(kind, **kw):
     print(json.dumps(dict(type=kind, **kw), ensure_ascii=False), flush=True)
@@ -107,13 +122,41 @@ def add_bundle(path, source, source_family=None):
     for v in values:
         if v==1 or (isinstance(v,str) and v.lower()=='iphone'): families.add('iPhone')
         if v==2 or (isinstance(v,str) and v.lower()=='ipad'): families.add('iPad')
-    family=next(iter(families)) if len(families)==1 else (firmware_family or source_family)
+    family=next(iter(families)) if len(families)==1 else (source_family or firmware_family)
     candidate=carrier.get('CarrierName')
     if not isinstance(candidate,str) or not candidate.strip(): candidate=info.get('CFBundleDisplayName')
     if not isinstance(candidate,str): candidate=''
     candidate=' '.join(candidate.split())[:160]
     label=TARGETS.get(name.lower()) or candidate
-    items.append(dict(id=str(len(items)),name=name,label=label,source=source,path=str(path),issue='；'.join(issues),family=family or '',selected=False))
+    items.append(dict(id=str(len(items)),name=name,label=label,source=source,path=str(path),issue='；'.join(issues),
+                      family=family or '',version=bundle_version(path,info),models=[],model_scope='',selected=False))
+
+def bundle_version(path, info):
+    version_info = {}
+    try:
+        file = path / 'version.plist'
+        if not file.is_symlink() and file.is_file() and file.stat().st_size <= 1024 * 1024:
+            data = plistlib.loads(file.read_bytes())
+            if isinstance(data, dict):
+                version_info = data
+    except (OSError, ValueError, plistlib.InvalidFileException, ExpatError):
+        pass
+    for key in ('CFBundleVersion', 'CFBundleShortVersionString'):
+        for data in (info, version_info):
+            value = data.get(key)
+            if isinstance(value, str) and re.fullmatch(r'[0-9][0-9A-Za-z.\-]{0,63}', value.strip()):
+                return value.strip()
+            if type(value) is int and 0 <= value < 10**16:
+                return str(value)
+    return ''
+
+def set_item_models(start, products, scope):
+    for item in items[start:]:
+        family = item['family']
+        matches = [product for product in products if family and product.startswith(family)]
+        item['models'] = [f'{MODEL_NAMES[product]} ({product})' if MODEL_NAMES.get(product) else product
+                          for product in matches]
+        item['model_scope'] = scope if matches else ''
 
 def scan_root(root, source):
     root=Path(root)
@@ -171,28 +214,54 @@ def inspect_firmware(path):
     all_types=manifest.get('SupportedProductTypes',[])
     if not types and all_types: raise ValueError('此固件不是已识别的 iPhone 或 iPad 固件。')
     kinds=sorted(set('iPhone' if x.startswith('iPhone') else 'iPad' for x in types))
-    table_path=Path(__file__).resolve().parent/'devices.json'
-    try: names=json.loads(table_path.read_text(encoding='utf-8'))
-    except Exception: names={}
-    models=[{'id':x,'name':names.get(x,'')} for x in types]
+    models=[{'id':x,'name':MODEL_NAMES.get(x,'')} for x in types]
     return {'path':str(p),'version':str(manifest.get('ProductVersion') or '未提供'),
             'build':str(manifest.get('ProductBuildVersion') or '未提供'),
             'models':models,'family':kinds[0] if len(kinds)==1 else '',
             'firmware_type': ' / '.join(kinds) if kinds else '未能识别'}
 
-def manifest_images(z):
+def read_optional_plist(z, name):
     try:
-        manifest=plistlib.loads(z.read('BuildManifest.plist'))
-        paths=[]
-        identities=manifest.get('BuildIdentities',[])
-        normal=[i for i in identities if not str(i.get('Info',{}).get('Variant','')).lower().startswith('recovery')]
-        for ident in normal or identities:
-            m=ident.get('Manifest',{})
-            # OS is the root filesystem; avoid extracting unrelated restore images.
-            p=m.get('OS',{}).get('Info',{}).get('Path')
-            if isinstance(p,str) and p in z.namelist() and p not in paths: paths.append(p)
-        return paths
-    except Exception: return []
+        entry = z.getinfo(name)
+        if entry.file_size <= 64 * 1024 * 1024:
+            value = plistlib.loads(z.read(entry))
+            if isinstance(value, dict):
+                return value
+    except (KeyError, OSError, ValueError, plistlib.InvalidFileException, zipfile.BadZipFile, ExpatError):
+        pass
+    return {}
+
+def manifest_images(z, products):
+    manifest = read_optional_plist(z, 'BuildManifest.plist')
+    restore = read_optional_plist(z, 'Restore.plist')
+    by_board = {}
+    device_map = restore.get('DeviceMap')
+    for device in device_map if isinstance(device_map, list) else []:
+        if not isinstance(device, dict):
+            continue
+        board, product = device.get('BoardConfig') or device.get('Model'), device.get('ProductType')
+        if isinstance(board, str) and product in products:
+            by_board.setdefault(board.lower(), set()).add(product)
+
+    identities = manifest.get('BuildIdentities')
+    identities = [i for i in identities if isinstance(i, dict)] if isinstance(identities, list) else []
+    def section(value, key):
+        child = value.get(key)
+        return child if isinstance(child, dict) else {}
+    normal = [i for i in identities if not str(section(i, 'Info').get('Variant', '')).lower().startswith('recovery')]
+    entries = set(z.namelist())
+    paths = {}
+    for identity in normal or identities:
+        path = section(section(section(identity, 'Manifest'), 'OS'), 'Info').get('Path')
+        if not isinstance(path, str) or path not in entries:
+            continue
+        info = section(identity, 'Info')
+        product = info.get('ProductType') or identity.get('ProductType')
+        board = info.get('DeviceClass')
+        matches = {product} if product in products else by_board.get(str(board).lower(), set())
+        paths.setdefault(path, []).append(matches)
+    return {path: sorted(set().union(*models)) if all(models) else []
+            for path, models in paths.items()}
 
 class AppleRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -272,29 +341,33 @@ def scan(path):
     elif p.name.lower().endswith('.dmg'): attach_image(p,'所选映像')
     elif p.name.lower().endswith('.ipsw'):
         meta=inspect_firmware(str(p)); firmware_family=meta['family'] or None; firmware_meta=meta
+        products=[model['id'] for model in meta['models']]
         with zipfile.ZipFile(p) as z:
             event('progress',message='正在扫描 IPSW 中可直接读取的运营商配置…')
             save_direct(z)
-            images=manifest_images(z)
+            set_item_models(0, products, 'firmware')
+            images=manifest_images(z, products)
             if not images:
                 choices=[i for i in z.infolist() if i.filename.lower().endswith(('.dmg','.dmg.aea')) and not any(s in i.filename.lower() for s in ('ramdisk','restore','cryptex'))]
                 choices.sort(key=lambda i:i.file_size, reverse=True)
-                images=[choices[0].filename] if choices else []
+                images={choices[0].filename: []} if choices else {}
                 if images: warnings.append('未能从清单确定系统映像，已尝试体积最大的候选映像；其他映像未扫描。')
             if not images and not items: warnings.append('未找到系统映像；该 IPSW 的布局可能不受支持。')
-            for index, name in enumerate(images):
+            for index, (name, models) in enumerate(images.items()):
                 if not validname(name): warnings.append('跳过不安全的映像路径：'+name); continue
+                start=len(items)
                 if name.lower().endswith('.aea'):
                     try:
                         image=extract_aea(z,name,index)
                         attach_image(image,'IPSW 系统映像 '+Path(name).name)
                     except Exception as e:
                         warnings.append('无法读取 AEA 系统映像 '+name+'：'+str(e)+'。可尝试选择已解密的 DMG 或已提取的文件夹。')
-                    continue
-                event('progress', message='正在从 IPSW 解压系统映像（可能需要较长时间和数 GB 空间）：'+Path(name).name)
-                image=Path(work)/('image-'+str(index)+'.dmg')
-                with z.open(name) as src, image.open('wb') as dst: shutil.copyfileobj(src,dst,1024*1024)
-                attach_image(image,'IPSW 系统映像 '+Path(name).name)
+                else:
+                    event('progress', message='正在从 IPSW 解压系统映像（可能需要较长时间和数 GB 空间）：'+Path(name).name)
+                    image=Path(work)/('image-'+str(index)+'.dmg')
+                    with z.open(name) as src, image.open('wb') as dst: shutil.copyfileobj(src,dst,1024*1024)
+                    attach_image(image,'IPSW 系统映像 '+Path(name).name)
+                set_item_models(start, models or products, 'image' if models else 'firmware')
     else: raise ValueError('请选择 .ipsw、已解密的 .dmg 或已提取的文件夹。')
     event('result',items=items,warnings=warnings)
 
@@ -325,7 +398,74 @@ def export_folder_name(meta):
     prefix='iPadOS' if family=='iPad' and major>=13 else 'iOS'
     return prefix+'_'+version+'('+build+')_ipcc'
 
-def export(ids, folder, grouped=False):
+def chinese_model_name(model):
+    model = re.sub(r'(\d+(?:\.\d+)?)-inch\b', r'\1 英寸', model)
+    model = re.sub(r'(\d+)(?:st|nd|rd|th) generation\b', r'第 \1 代', model)
+    for english, chinese in (
+        ('Cellular', '蜂窝网络版'), ('WiFi', '无线局域网版'), ('Global', '国际版'),
+        ('China', '中国版'), ('(US)', '(美国版)'), ('Mid 2012', '2012 年中'), ('1TB Model', '1 TB 版')
+    ):
+        model = model.replace(english, chinese)
+    return model
+
+def write_export_report(out, files, language, firmware):
+    english = language == 'en'
+    unknown = 'Unknown' if english else '未知'
+    carrier_label = 'Carrier: ' if english else '运营商：'
+    version_label = 'IPCC version: ' if english else 'IPCC 版本：'
+    source = Path(firmware['path']).name if firmware else unknown
+    if english:
+        header = ['IPCC Export Information',
+                  'Models come from the firmware manifest. Check the device model and carrier. Verify the signature and installation compatibility on the device.',
+                  'Source firmware: ' + source]
+    else:
+        header = ['IPCC 导出说明',
+                  '机型来自固件清单。请核对设备型号与运营商。签名和刷入兼容性需实机验证。',
+                  '来源固件：' + source]
+    device_groups = {}
+    entries = []
+    for file in files:
+        model_label = 'Device models: ' if english else '设备型号：'
+        model_names = [re.sub(r' \((?:iPhone|iPad)\d+,\d+\)$', '', model)
+                       for model in file['models'] if not re.fullmatch(r'(?:iPhone|iPad)\d+,\d+', model)]
+        models = list(dict.fromkeys(model_names))
+        if models:
+            if file['model_scope'] == 'firmware':
+                model_label = 'Device models (firmware manifest): ' if english else '设备型号（固件清单）：'
+            model_text = ', '.join(models) if english else '、'.join(map(chinese_model_name, models))
+        elif file['family']:
+            detail = ' (specific model unknown)' if english else '（具体型号未知）'
+            model_text = file['family'] + detail
+        else:
+            model_text = unknown
+        name = Path(file['path']).name
+        device_groups.setdefault(model_label + model_text, []).append(name)
+        entries.append('\n'.join([name, carrier_label + (file['carrier'] or unknown),
+                                   version_label + (file['version'] or unknown)]))
+    for models, names in device_groups.items():
+        if len(device_groups) > 1:
+            files_label = ' | Files: ' if english else ' ｜ 文件：'
+            models += files_label + (', ' if english else '、').join(names)
+        header.append(models)
+    content = '\n\n'.join(['\n'.join(header), *entries]) + '\n'
+    number = 1
+    while True:
+        suffix = '' if number == 1 else f' ({number})'
+        report = out / f'IPCC_Export_Info{suffix}.txt'
+        try:
+            handle = report.open('x', encoding='utf-8')
+        except FileExistsError:
+            number += 1
+            continue
+        try:
+            with handle:
+                handle.write(content)
+        except OSError:
+            report.unlink(missing_ok=True)
+            raise
+        return str(report)
+
+def export(ids, folder, grouped=False, language='zh'):
     out=Path(folder)
     if not out.is_dir(): raise ValueError('导出位置不是有效文件夹。')
     selected=[i for i in items if i['id'] in ids]
@@ -384,11 +524,19 @@ def export(ids, folder, grouped=False):
                 except FileExistsError:
                     target=out/(name+suffix+'_'+str(number)+'.ipcc'); number+=1
             os.unlink(tmp); tmp=None
-            successes.append(str(target))
+            carrier = item['label']
+            if language == 'en':
+                carrier = ENGLISH_CARRIER_NAMES.get(name.lower(), carrier)
+            successes.append(dict(path=str(target), carrier=carrier,
+                                  **{key:item[key] for key in ('version','family','models','model_scope')}))
         except Exception as e: errors.append(item['name']+'：'+str(e))
         finally:
             if tmp and os.path.exists(tmp): os.unlink(tmp)
-    event('exported',files=successes,errors=errors,folder=str(out))
+    report=''; report_error=''
+    if successes:
+        try: report=write_export_report(out,successes,language,firmware_meta)
+        except OSError as e: report_error=str(e)
+    event('exported',files=successes,errors=errors,folder=str(out),report=report,report_error=report_error)
 
 try:
     for line in sys.stdin:
@@ -396,7 +544,7 @@ try:
             cmd=json.loads(line); action=cmd.get('action')
             if action=='inspect': event('firmware_info',**inspect_firmware(cmd['path']))
             elif action=='scan': scan(cmd['path'])
-            elif action=='export': export(cmd['ids'],cmd['folder'],cmd.get('grouped',False))
+            elif action=='export': export(cmd['ids'],cmd['folder'],cmd.get('grouped',False),cmd.get('language','zh'))
             elif action=='cleanup':
                 message=cleanup()
                 event('cleanup_result',ok=not bool(message),message=message)

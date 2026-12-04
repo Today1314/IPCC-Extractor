@@ -7,11 +7,11 @@
 
 A macOS app for finding and exporting carrier bundles from iPhone and cellular iPad firmware.
 
-## What’s new in 1.1 Beta
+## What’s new in 1.2 Beta
 
-- Fixed truncated English text in the About window.
-- Added a GitHub icon beside the project link.
-- The installer replaces the previous version; quit it before updating.
+- The carrier list and export results show each IPCC's carrier bundle version.
+- Each batch includes an `IPCC_Export_Info.txt` report in the app’s current language. Its header shows the full source IPSW filename and the device model names when identified. Each file entry shows the carrier name and IPCC version.
+- Device models are inferred from the source firmware or system image. Verify installation on the target device.
 
 ## Download and install
 
@@ -48,11 +48,11 @@ Source code is published for inspection. No open-source license has been selecte
 
 一款适用于 macOS 的工具，从 iPhone 和蜂窝版 iPad 固件中查找并导出运营商配置包。
 
-## 1.1 Beta 更新
+## 1.2 Beta 更新
 
-- 修复“关于”窗口中英文说明显示不全的问题。
-- 为 GitHub 项目链接增加图标。
-- 安装包可覆盖旧版，下载前请先退出旧版。
+- 运营商列表和导出结果会显示每个 IPCC 的运营商配置版本。
+- 每批导出附带 `IPCC_Export_Info.txt`，语言跟随应用界面。表头列出完整的来源 IPSW 文件名和能识别的设备型号。每个文件下列出运营商名称和 IPCC 版本。
+- 设备型号依据来源固件或系统映像识别，实际能否刷入需在目标设备上验证。
 
 ## 下载安装
 

@@ -7,6 +7,10 @@ struct Carrier: Identifiable {
     let label: String
     let source: String
     let issue: String
+    let version: String
+    let family: String
+    let models: [String]
+    let modelScope: String
     var selected: Bool
     var isCommon: Bool { ["cmcc_cn", "unicom_cn", "chinatelecom_usim_cn", "cbn_cn"].contains(name.lowercased()) }
 }
@@ -16,6 +20,7 @@ final class Model: ObservableObject {
     @Published var input = "尚未选择固件或文件夹"
     @Published var status = "选择本地 IPSW 固件开始扫描。"
     @Published var notice = ""
+    @Published var exportReport: URL?
     @Published var busy = false
     @Published var query = ""
     @Published var ready = false
@@ -24,6 +29,17 @@ final class Model: ObservableObject {
     var isEnglish: Bool { language == "en" }
     func tr(_ chinese: String, _ english: String) -> String { isEnglish ? english : chinese }
     func display(_ text: String) -> String { translateBackend(text, english: isEnglish) }
+    func carrierDetails(version: String, family: String, models: [String], scope: String) -> String {
+        let versionText = "运营商配置版本：\(version.isEmpty ? "未知" : version)"
+        let modelText: String
+        if models.isEmpty {
+            modelText = family.isEmpty ? "具体机型未知" : "\(family)（具体机型未知）"
+        } else {
+            let label = scope == "image" ? "来源映像机型：" : "来源固件机型（整包清单）："
+            modelText = label + models.joined(separator: " / ")
+        }
+        return "\(versionText)  ·  \(modelText)"
+    }
     func setLanguage(_ value: String) { language = value == "en" ? "en" : "zh"; UserDefaults.standard.set(language, forKey: "uiLanguage") }
     func carrierTitle(_ carrier: Carrier) -> String {
         if isEnglish {
@@ -127,17 +143,34 @@ final class Model: ObservableObject {
         case "result":
             carriers = (msg["items"] as? [[String: Any]] ?? []).compactMap { d in
                 guard let id = d["id"] as? String, let name = d["name"] as? String else { return nil }
-                return Carrier(id: id, name: name, label: d["label"] as? String ?? "", source: d["source"] as? String ?? "", issue: d["issue"] as? String ?? "", selected: d["selected"] as? Bool ?? false)
+                return Carrier(id: id, name: name, label: d["label"] as? String ?? "",
+                               source: d["source"] as? String ?? "", issue: d["issue"] as? String ?? "",
+                               version: d["version"] as? String ?? "", family: d["family"] as? String ?? "",
+                               models: d["models"] as? [String] ?? [], modelScope: d["model_scope"] as? String ?? "",
+                               selected: d["selected"] as? Bool ?? false)
             }
             let warnings = msg["warnings"] as? [String] ?? []
             notice = warnings.joined(separator: "\n\n")
             status = carriers.isEmpty ? "未找到可读取的运营商配置。" : "扫描完成，找到 \(carriers.count) 个配置包。请勾选后导出。"
             if !closing { busy = false }
         case "exported":
-            let files = msg["files"] as? [String] ?? []
+            let files = msg["files"] as? [[String: Any]] ?? []
             let errors = msg["errors"] as? [String] ?? []
+            let report = msg["report"] as? String ?? ""
+            let reportError = msg["report_error"] as? String ?? ""
+            exportReport = report.isEmpty ? nil : URL(fileURLWithPath: report)
+            let saved = files.compactMap { file -> String? in
+                guard let path = file["path"] as? String else { return nil }
+                let details = carrierDetails(version: file["version"] as? String ?? "", family: file["family"] as? String ?? "",
+                                             models: file["models"] as? [String] ?? [], scope: file["model_scope"] as? String ?? "")
+                return "\(path)\n\(details)"
+            }
             status = "导出完成：成功 \(files.count) 个，失败 \(errors.count) 个。"
-            notice = ([files.isEmpty ? "" : "已保存：\n" + files.joined(separator: "\n"), errors.isEmpty ? "" : "未能导出：\n" + errors.joined(separator: "\n"), "已检查压缩包结构和文件内容；不代表 Apple 签名、设备兼容性或安装成功已获验证。"].filter { !$0.isEmpty }).joined(separator: "\n\n")
+            notice = [saved.isEmpty ? "" : "已保存：\n" + saved.joined(separator: "\n\n"),
+                      errors.isEmpty ? "" : "未能导出：\n" + errors.joined(separator: "\n"),
+                      reportError.isEmpty ? "" : "未能保存导出说明：\n" + reportError,
+                      "已检查压缩包结构和文件内容；不代表 Apple 签名、设备兼容性或安装成功已获验证。"]
+                .filter { !$0.isEmpty }.joined(separator: "\n\n")
             if !closing { busy = false }
         default: break
         }
@@ -150,6 +183,7 @@ final class Model: ObservableObject {
     }
     private func beginScan(_ url: URL) {
         input = url.path; carriers = []; notice = ""; query = ""; busy = true
+        exportReport = nil
         status = "准备扫描…"; send(["action":"scan", "path":url.path])
     }
     func choose() {
@@ -173,8 +207,9 @@ final class Model: ObservableObject {
             alert.addButton(withTitle: tr("新建文件夹", "Create Folder")); alert.addButton(withTitle: tr("直接保存", "Save Here")); alert.addButton(withTitle: tr("取消", "Cancel"))
             let result = alert.runModal()
             if result == .alertThirdButtonReturn { return }
-            busy = true; notice = ""; status = "准备导出…"
-            send(["action":"export", "ids":ids, "folder":url.path, "grouped":result == .alertFirstButtonReturn])
+            busy = true; notice = ""; exportReport = nil; status = "准备导出…"
+            send(["action":"export", "ids":ids, "folder":url.path,
+                  "grouped":result == .alertFirstButtonReturn, "language":language])
         }
     }
     func prepareToClose(_ completion: @escaping (Bool, String) -> Void) {
@@ -214,11 +249,14 @@ struct ContentView: View {
         )).toggleStyle(.checkbox).disabled(model.busy || !available)
     }
     @ViewBuilder func carrierRow(_ i: Int) -> some View {
+        let carrier = model.carriers[i]
         HStack(alignment: .top, spacing: 10) {
-            Toggle("", isOn: $model.carriers[i].selected).labelsHidden().disabled(model.busy || !model.carriers[i].issue.isEmpty)
+            Toggle("", isOn: $model.carriers[i].selected).labelsHidden().disabled(model.busy || !carrier.issue.isEmpty)
             VStack(alignment: .leading, spacing: 3) {
-                Text("\(model.carrierTitle(model.carriers[i]))  ·  \(model.carriers[i].name)")
-                Text(model.display(model.carriers[i].issue.isEmpty ? model.carriers[i].source : model.carriers[i].issue)).font(.caption).foregroundColor(model.carriers[i].issue.isEmpty ? .secondary : .red).lineLimit(2)
+                Text("\(model.carrierTitle(carrier))  ·  \(carrier.name)")
+                let details = model.display(model.carrierDetails(version: carrier.version, family: carrier.family, models: carrier.models, scope: carrier.modelScope))
+                Text(details).font(.caption).foregroundColor(.secondary).lineLimit(2).help(details)
+                Text(model.display(carrier.issue.isEmpty ? carrier.source : carrier.issue)).font(.caption).foregroundColor(carrier.issue.isEmpty ? .secondary : .red).lineLimit(2)
             }
         }.padding(.vertical, 2)
     }
@@ -287,6 +325,13 @@ struct ContentView: View {
                 if model.busy { ProgressView().controlSize(.small) }
                 Text(model.display(model.status)).font(.callout).textSelection(.enabled)
                 Spacer()
+                if let report = model.exportReport {
+                    Button(model.tr("打开导出说明", "Open Export Info")) {
+                        if !NSWorkspace.shared.open(report) {
+                            model.notice += "\n\n" + model.tr("无法打开导出说明：", "Could not open export info: ") + report.path
+                        }
+                    }
+                }
                 Button(model.tr("批量导出 IPCC…", "Export Selected IPCCs…")) { model.export() }.disabled(model.busy || !model.ready || !model.carriers.contains(where: { $0.selected }))
             }
             if !model.notice.isEmpty {
@@ -327,7 +372,8 @@ struct AboutView: View {
         VStack(spacing: 12) {
             Image(nsImage: NSApplication.shared.applicationIconImage).resizable().frame(width: 96, height: 96)
             Text(model.tr("IPCC提取工具", "IPCC Extractor")).font(.title2.bold())
-            Text(model.tr("版本 1.1 Beta", "Version 1.1 Beta")).foregroundColor(.secondary)
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2"
+            Text(model.tr("版本 \(version) Beta", "Version \(version) Beta")).foregroundColor(.secondary)
             Divider().padding(.vertical, 4)
             Text(model.tr("从 iPhone 和蜂窝版 iPad 固件中提取运营商配置", "Extract carrier bundles from iPhone and cellular iPad firmware"))
                 .multilineTextAlignment(.center).foregroundColor(.secondary)
